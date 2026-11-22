@@ -290,8 +290,6 @@ definitions:
       schema:
         additionalProperties: {}
         type: object
-      synchronous:
-        type: boolean
       updated_at:
         type: string
     required:

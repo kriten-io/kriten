@@ -362,10 +362,5 @@ func (tc *TaskController) RunTask(ctx *gin.Context) {
 		return
 	}
 
-	if (job.Name != "") && (job.Completed != 0) {
-		ctx.JSON(http.StatusOK, job)
-		return
-	}
-
 	ctx.JSON(http.StatusOK, models.JobMessage{Message: "job created successfully", JobID: job.ID, JobName: job.Name})
 }

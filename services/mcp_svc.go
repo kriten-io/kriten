@@ -48,7 +48,6 @@ type AgentTask struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Schema      map[string]any `json:"schema"`
-	Synchronous bool           `json:"synchronous"`
 }
 
 type AgentTaskList struct {
@@ -146,7 +145,7 @@ func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "run_task",
-		Description: "Run a task with extra_vars that must match the task's input schema. Returns the created job id and status. Use get_job with the id to read the result. Synchronous tasks wait for completion before returning.",
+		Description: "Run a task with extra_vars that must match the task's input schema. Returns the created job id and status. Use get_job with the id to read the result.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in AgentRunTaskInput) (*mcp.CallToolResult, AgentJobResult, error) {
 		if !authenticated {
 			return nil, AgentJobResult{}, ErrSvcForbidden
@@ -337,7 +336,6 @@ func toAgentTask(task *models.Task) AgentTask {
 		Name:        task.Name,
 		Description: task.Description,
 		Schema:      task.Schema,
-		Synchronous: task.Synchronous,
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 type JobService interface {
 	ListJobs([]string, models.JobQueryParams) ([]models.Job, int, error)
 	GetJob(uuid.UUID) (models.Job, error)
+	GetJobStatus(uuid.UUID) (models.Job, error)
 	GetLog(uuid.UUID) (string, error)
 	StoreJob(models.Job) (models.Job, error)
 	RefreshJob(uuid.UUID) error
@@ -31,18 +33,27 @@ type JobServiceImpl struct {
 	db        *gorm.DB
 	config    config.Config
 	queue     chan uuid.UUID
-	inFlight  map[uuid.UUID]struct{}
-	mu        sync.Mutex
+	replicaID string
 	startOnce sync.Once
 }
 
 func NewJobService(database *gorm.DB, config config.Config) JobService {
 	return &JobServiceImpl{
-		db:       database,
-		config:   config,
-		queue:    make(chan uuid.UUID, 64),
-		inFlight: make(map[uuid.UUID]struct{}),
+		db:        database,
+		config:    config,
+		queue:     make(chan uuid.UUID, 64),
+		replicaID: newReplicaID(),
 	}
+}
+
+// newReplicaID identifies this API process in job claims. The hostname is the
+// pod name in Kubernetes; the suffix keeps restarted processes distinct.
+func newReplicaID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "kriten"
+	}
+	return host + "-" + uuid.NewV4().String()[:8]
 }
 
 func findDelimitedString(str string) ([]byte, error) {
@@ -135,6 +146,23 @@ func (j *JobServiceImpl) GetJob(id uuid.UUID) (models.Job, error) {
 	return job, nil
 }
 
+// GetJobStatus returns a job without its stdout and json_data, for frequent
+// polling.
+func (j *JobServiceImpl) GetJobStatus(id uuid.UUID) (models.Job, error) {
+	var job models.Job
+
+	res := j.db.Select("id", "name", "task_id", "status", "failed", "completed", "fail_reason", "completion_time").
+		Where("id = ?", id).First(&job)
+	if res.Error != nil {
+		if errors.Is(res.Error, gorm.ErrRecordNotFound) {
+			return job, fmt.Errorf("job '%s': %w", id, ErrSvcObjNotFound)
+		}
+		return job, fmt.Errorf("failed to get job '%s': %w", id, res.Error)
+	}
+
+	return job, nil
+}
+
 func (j *JobServiceImpl) GetLog(id uuid.UUID) (string, error) {
 	var job models.Job
 
@@ -199,47 +227,78 @@ func (j *JobServiceImpl) StartWorkers() {
 	})
 }
 
+// enqueueRunningJobs claims a batch of running jobs for this replica and hands
+// them to the local worker queue. Claims are rows in Postgres, so replicas
+// never refresh the same job at the same time.
 func (j *JobServiceImpl) enqueueRunningJobs() {
-	var jobs []models.Job
-
-	if err := j.db.Select("id").Where("status = ?", "running").Order("updated_at ASC").Find(&jobs).Error; err != nil {
-		log.Printf("failed to list running jobs: %v", err)
+	ids, err := j.claimRunningJobs(cap(j.queue))
+	if err != nil {
+		log.Printf("failed to claim running jobs: %v", err)
 		return
 	}
 
-	for _, job := range jobs {
-		j.mu.Lock()
-		if _, exists := j.inFlight[job.ID]; exists {
-			j.mu.Unlock()
-			continue
-		}
-		j.inFlight[job.ID] = struct{}{}
-		j.mu.Unlock()
-
+	for _, id := range ids {
 		select {
-		case j.queue <- job.ID:
+		case j.queue <- id:
 		default:
-			j.release(job.ID)
+			j.releaseClaim(id)
 		}
 	}
+}
+
+// claimRunningJobs marks up to limit running jobs as claimed by this replica.
+// A job is claimable when it has no claim or its lease has expired, so a
+// crashed replica's jobs are picked up once the lease runs out.
+func (j *JobServiceImpl) claimRunningJobs(limit int) ([]uuid.UUID, error) {
+	var rawIDs []string
+
+	err := j.db.Raw(`
+		UPDATE jobs SET claimed_by = ?, claimed_until = NOW() + make_interval(secs => ?)
+		WHERE id IN (
+			SELECT id FROM jobs
+			WHERE status = ? AND (claimed_until IS NULL OR claimed_until < NOW())
+			ORDER BY updated_at ASC
+			LIMIT ?
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id`,
+		j.replicaID, j.config.Jobs.ClaimLease, "running", limit,
+	).Scan(&rawIDs).Error
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]uuid.UUID, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		id, err := uuid.FromString(raw)
+		if err != nil {
+			continue
+		}
+		ids = append(ids, id)
+	}
+
+	return ids, nil
 }
 
 func (j *JobServiceImpl) worker() {
 	for id := range j.queue {
-		func() {
-			defer j.release(id)
-
-			if err := j.refreshJob(id); err != nil {
-				log.Printf("failed to refresh job '%s': %v", id, err)
-			}
-		}()
+		if err := j.refreshJob(id); err != nil {
+			log.Printf("failed to refresh job '%s': %v", id, err)
+		}
+		j.releaseClaim(id)
 	}
 }
 
-func (j *JobServiceImpl) release(id uuid.UUID) {
-	j.mu.Lock()
-	delete(j.inFlight, id)
-	j.mu.Unlock()
+// releaseClaim clears this replica's claim so the job is polled again on the
+// next interval. The replica check protects a claim taken over after a lease
+// expired.
+func (j *JobServiceImpl) releaseClaim(id uuid.UUID) {
+	err := j.db.Model(&models.Job{}).
+		Where("id = ? AND claimed_by = ?", id, j.replicaID).
+		Updates(map[string]interface{}{"claimed_by": "", "claimed_until": nil}).Error
+	if err != nil {
+		log.Printf("failed to release claim on job '%s': %v", id, err)
+	}
 }
 
 func (j *JobServiceImpl) refreshJob(id uuid.UUID) error {

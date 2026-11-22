@@ -3,11 +3,13 @@ package main
 import (
 	"fmt"
 	"log"
+	"net"
 	"path/filepath"
 	"time"
 
 	"github.com/kriten-io/kriten/config"
 	"github.com/kriten-io/kriten/controllers"
+	"github.com/kriten-io/kriten/grpcserver"
 	"github.com/kriten-io/kriten/middlewares"
 	"github.com/kriten-io/kriten/services"
 
@@ -228,6 +230,18 @@ func main() {
 	if conf.MCP.Enabled {
 		mc.SetMcpRoutes(basepath.Group("/mcp"), conf)
 		log.Println("MCP server enabled at /api/v1/mcp")
+	}
+
+	if conf.GRPC.Enabled {
+		lis, err := net.Listen("tcp", fmt.Sprintf(":%d", conf.GRPC.Port))
+		if err != nil {
+			log.Fatal(err)
+		}
+		grpcServer := grpcserver.NewServer(ts, js, as, conf).GRPCServer()
+		go func() {
+			log.Fatal(grpcServer.Serve(lis))
+		}()
+		log.Printf("gRPC server listening on port %d", conf.GRPC.Port)
 	}
 
 	js.StartWorkers()

@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+package kriten.v1;
+
+import "google/protobuf/struct.proto";
+
+option go_package = "github.com/kriten-io/kriten/proto/kriten/v1;kritenv1";
+
+service KritenService {
+  rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
+  rpc RunTask(RunTaskRequest) returns (Job);
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+  rpc GetJob(GetJobRequest) returns (Job);
+  // WatchJob streams status changes for a job until it reaches a terminal
+  // state. The terminal event carries json_data; stdout is read with GetJob.
+  rpc WatchJob(WatchJobRequest) returns (stream JobEvent);
+}
+
+message Task {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string runner_id = 4;
+  string command = 5;
+  google.protobuf.Struct schema = 6;
+  string created_at = 7;
+  string updated_at = 8;
+}
+
+message ListTasksRequest {
+  int32 limit = 1;
+  int32 offset = 2;
+  string name = 3;
+}
+
+message ListTasksResponse {
+  repeated Task tasks = 1;
+  int32 total = 2;
+}
+
+message RunTaskRequest {
+  string task_id = 1;
+  google.protobuf.Struct extra_vars = 2;
+}
+
+message Job {
+  string id = 1;
+  string name = 2;
+  string task_id = 3;
+  string task_name = 4;
+  string owner = 5;
+  string start_time = 6;
+  string completion_time = 7;
+  int32 failed = 8;
+  int32 completed = 9;
+  string status = 10;
+  string fail_reason = 11;
+  string stdout = 12;
+  google.protobuf.Struct json_data = 13;
+  string created_at = 14;
+  string updated_at = 15;
+}
+
+message ListJobsRequest {
+  int32 limit = 1;
+  int32 offset = 2;
+  string owner = 3;
+  string status = 4;
+  string name = 5;
+}
+
+message ListJobsResponse {
+  repeated Job jobs = 1;
+  int32 total = 2;
+}
+
+message GetJobRequest {
+  string id = 1;
+}
+
+message WatchJobRequest {
+  string id = 1;
+}
+
+message JobEvent {
+  string job_id = 1;
+  string status = 2;
+  int32 failed = 3;
+  int32 completed = 4;
+  string fail_reason = 5;
+  string completion_time = 6;
+  bool terminal = 7;
+  google.protobuf.Struct json_data = 8;
+}

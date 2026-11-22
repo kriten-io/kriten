@@ -20,6 +20,8 @@ type Job struct {
 	FailReason     string                 `json:"failed_reason,omitempty"`
 	Stdout         string                 `json:"stdout,omitempty"`
 	JsonData       map[string]interface{} `gorm:"serializer:json;type:jsonb" json:"json_data,omitempty"`
+	ClaimedBy      string                 `json:"-"`
+	ClaimedUntil   *time.Time             `json:"-"`
 	CreatedAt      time.Time              `json:"created_at"`
 	UpdatedAt      time.Time              `json:"updated_at"`
 }

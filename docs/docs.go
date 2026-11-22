@@ -4208,9 +4208,6 @@ const docTemplate = `{
                     "type": "object",
                     "additionalProperties": {}
                 },
-                "synchronous": {
-                    "type": "boolean"
-                },
                 "updated_at": {
                     "type": "string"
                 }

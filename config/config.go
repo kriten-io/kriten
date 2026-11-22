@@ -12,6 +12,10 @@ const (
 	JobsTTLDefault               = 3600
 	JobsWorkerCountDefault       = 2
 	JobsPollIntervalDefault      = 5
+	JobsClaimLeaseDefault        = 30
+	WatchIntervalDefault         = 5
+	WatchMaxDurationDefault      = 3600
+	GRPCPortDefault              = 9090
 	SchedulerPollIntervalDefault = 10
 	JWTExpirySecondsDefault      = 3600
 	MCPStdoutLimitDefault        = 65536
@@ -50,6 +54,18 @@ type DBConfig struct {
 type JobsConfig struct {
 	WorkerCount  int
 	PollInterval int
+	ClaimLease   int
+}
+
+type WatchConfig struct {
+	Interval    int
+	MaxDuration int
+}
+
+type GRPCConfig struct {
+	Enabled    bool
+	Port       int
+	Reflection bool
 }
 
 type SchedulerConfig struct {
@@ -75,6 +91,8 @@ type Config struct {
 	Jobs         JobsConfig
 	Scheduler    SchedulerConfig
 	MCP          MCPConfig
+	Watch        WatchConfig
+	GRPC         GRPCConfig
 	DebugMode    bool
 }
 
@@ -115,6 +133,7 @@ func NewConfig(gitBranch string) Config {
 		Jobs: JobsConfig{
 			WorkerCount:  getEnvAsInt("JOBS_WORKER_COUNT", JobsWorkerCountDefault),
 			PollInterval: getEnvAsInt("JOBS_POLL_INTERVAL", JobsPollIntervalDefault),
+			ClaimLease:   getEnvAsPositiveIntWarn("JOBS_CLAIM_LEASE", JobsClaimLeaseDefault),
 		},
 		Scheduler: SchedulerConfig{
 			PollInterval: getEnvAsInt("SCHEDULER_POLL_INTERVAL", SchedulerPollIntervalDefault),
@@ -124,6 +143,15 @@ func NewConfig(gitBranch string) Config {
 			StdoutLimit:    getEnvAsPositiveIntWarn("MCP_STDOUT_LIMIT", MCPStdoutLimitDefault),
 			MaxWaitSeconds: getEnvAsPositiveIntWarn("MCP_MAX_WAIT_SECONDS", MCPMaxWaitSecondsDefault),
 			PollIntervalMs: getEnvAsPositiveIntWarn("MCP_POLL_INTERVAL_MS", MCPPollIntervalMsDefault),
+		},
+		Watch: WatchConfig{
+			Interval:    getEnvAsPositiveIntWarn("WATCH_INTERVAL", WatchIntervalDefault),
+			MaxDuration: getEnvAsPositiveIntWarn("WATCH_MAX_DURATION", WatchMaxDurationDefault),
+		},
+		GRPC: GRPCConfig{
+			Enabled:    getEnvAsBoolWarn("GRPC_ENABLED", false),
+			Port:       getEnvAsPositiveIntWarn("GRPC_PORT", GRPCPortDefault),
+			Reflection: getEnvAsBoolWarn("GRPC_REFLECTION", false),
 		},
 	}
 }
