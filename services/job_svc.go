@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kriten-io/kriten/config"
 	"github.com/kriten-io/kriten/helpers"
@@ -16,6 +17,8 @@ import (
 
 	uuid "github.com/satori/go.uuid"
 	"gorm.io/gorm"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -376,7 +379,7 @@ func (j *JobServiceImpl) getJobFromK8s(jobName string) (models.Job, error) {
 	}
 	jobStatus.Failed = job.Status.Failed
 	jobStatus.Completed = job.Status.Succeeded
-	jobStatus.Status = jobStatusFromK8s(job.Status.Failed, job.Status.Succeeded)
+	jobStatus.Status = jobStatusFromK8s(job)
 
 	labelSelector := fmt.Sprintf("job-name=%s", jobName)
 
@@ -390,38 +393,14 @@ func (j *JobServiceImpl) getJobFromK8s(jobName string) (models.Job, error) {
 	}
 
 	for i := range pods.Items {
-		for c := range pods.Items[i].Status.InitContainerStatuses {
-			if !pods.Items[i].Status.InitContainerStatuses[c].Ready {
-				state := pods.Items[i].Status.InitContainerStatuses[c].State
-				if state.Waiting != nil {
-					if state.Waiting.Reason == "ImagePullBackOff" {
-						jobStatus.FailReason = "failed to pull init container image from container registry."
-						return jobStatus, nil
-					}
-				}
-				if state.Terminated != nil && state.Terminated.ExitCode != 0 {
-					if state.Terminated.Reason == "Error" {
-						jobStatus.FailReason = "failed to clone repo: wrong repo url or incorrect credentials."
-						return jobStatus, nil
-					}
-					return jobStatus, fmt.Errorf("init container failed with exit code %d (reason: %s)", state.Terminated.ExitCode, state.Terminated.Reason)
-				}
-			}
+		reason, imagePullFailed := podFailure(&pods.Items[i])
+		if imagePullFailed {
+			// The container never started, so there are no logs to read.
+			jobStatus.FailReason = reason
+			return jobStatus, nil
 		}
-		for c := range pods.Items[i].Status.ContainerStatuses {
-			if !pods.Items[i].Status.ContainerStatuses[c].Ready {
-				state := pods.Items[i].Status.ContainerStatuses[c].State
-				if state.Waiting != nil {
-					if state.Waiting.Reason == "ImagePullBackOff" {
-						jobStatus.FailReason = "failed to pull application container image from container registry."
-						return jobStatus, nil
-					}
-				}
-				if state.Terminated != nil && state.Terminated.ExitCode != 0 {
-					jobStatus.FailReason = fmt.Sprintf("application container failed with exit code %d (reason: %s)", state.Terminated.ExitCode, state.Terminated.Reason)
-					return jobStatus, nil
-				}
-			}
+		if reason != "" {
+			jobStatus.FailReason = reason
 		}
 	}
 
@@ -436,7 +415,61 @@ func (j *JobServiceImpl) getJobFromK8s(jobName string) (models.Job, error) {
 		jobStatus.JsonData = parseJobJSON(jobStatus.Stdout)
 	}
 
+	jobStatus.Stdout = truncateStdoutTail(jobStatus.Stdout)
+
 	return jobStatus, nil
+}
+
+// podFailure returns the reason a pod's init or application container failed.
+// It returns an empty reason when no container failed. imagePullFailed reports
+// that a container could not start because its image could not be pulled.
+func podFailure(pod *corev1.Pod) (reason string, imagePullFailed bool) {
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.Ready {
+			continue
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ImagePullBackOff" {
+			return "failed to pull init container image from container registry.", true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			if t.Reason == "Error" {
+				reason = "failed to clone repo: wrong repo url or incorrect credentials."
+			} else {
+				reason = fmt.Sprintf("init container failed with exit code %d (reason: %s)", t.ExitCode, t.Reason)
+			}
+		}
+	}
+
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Ready {
+			continue
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ImagePullBackOff" {
+			return "failed to pull application container image from container registry.", true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			reason = fmt.Sprintf("application container failed with exit code %d (reason: %s)", t.ExitCode, t.Reason)
+		}
+	}
+
+	return reason, false
+}
+
+// jobStdoutMaxBytes caps the stdout stored for a job. The end of the output is
+// kept, because tracebacks and final errors are printed last.
+const jobStdoutMaxBytes = 1 << 20
+
+func truncateStdoutTail(stdout string) string {
+	if len(stdout) <= jobStdoutMaxBytes {
+		return stdout
+	}
+
+	start := len(stdout) - jobStdoutMaxBytes
+	for start < len(stdout) && !utf8.RuneStart(stdout[start]) {
+		start++
+	}
+
+	return fmt.Sprintf("[output truncated: showing last %d bytes]\n", len(stdout)-start) + stdout[start:]
 }
 
 func (j *JobServiceImpl) getK8sLog(jobName string) (string, error) {
@@ -477,14 +510,19 @@ func (j *JobServiceImpl) getK8sLog(jobName string) (string, error) {
 	return logs, nil
 }
 
-func jobStatusFromK8s(failed int32, completed int32) string {
-	if failed == 0 && completed == 0 {
-		return "running"
-	}
-	if completed != 0 {
+// jobStatusFromK8s reports a job as failed only when Kubernetes gives up on it,
+// after backoffLimit retries. A single failed pod that is being retried is
+// still running.
+func jobStatusFromK8s(job *batchv1.Job) string {
+	if job.Status.Succeeded != 0 {
 		return "completed"
 	}
-	return "failed"
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return "failed"
+		}
+	}
+	return "running"
 }
 
 func parseJobJSON(stdout string) map[string]interface{} {
