@@ -23,7 +23,7 @@ import (
 )
 
 type TaskExecutor interface {
-	ExecuteTask(string, uuid.UUID, string) (models.Job, error)
+	ExecuteTask(trigger string, username string, taskID uuid.UUID, extraVars string) (models.Job, error)
 }
 
 type TaskService interface {
@@ -374,7 +374,7 @@ func (t *TaskServiceImpl) RunTask(meta models.AuditMetadata, username string, ta
 	audit := t.auditService.InitialiseAuditLog(meta, "run", "tasks", AuditTarget("id", taskID.String()))
 	defer func() { t.auditService.CreateAudit(audit) }()
 
-	job, err := t.executeTask(username, taskID, extraVars)
+	job, err := t.executeTask(models.TriggerManual, username, taskID, extraVars)
 	if err != nil {
 		return models.Job{}, err
 	}
@@ -384,11 +384,11 @@ func (t *TaskServiceImpl) RunTask(meta models.AuditMetadata, username string, ta
 	return job, nil
 }
 
-func (t *TaskServiceImpl) ExecuteTask(username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
-	return t.executeTask(username, taskID, extraVars)
+func (t *TaskServiceImpl) ExecuteTask(trigger string, username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
+	return t.executeTask(trigger, username, taskID, extraVars)
 }
 
-func (t *TaskServiceImpl) executeTask(username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
+func (t *TaskServiceImpl) executeTask(trigger string, username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
 	var jobStatus models.Job
 
 	task, err := t.getTaskByID(taskID)
@@ -490,6 +490,7 @@ func (t *TaskServiceImpl) executeTask(username string, taskID uuid.UUID, extraVa
 		TaskID:    task.ID,
 		TaskName:  taskName,
 		Owner:     username,
+		Trigger:   trigger,
 		Status:    "running",
 		StartTime: job.CreationTimestamp.Format(time.UnixDate),
 	})

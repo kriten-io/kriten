@@ -24,6 +24,7 @@ import (
 
 type JobService interface {
 	ListJobs([]string, models.JobQueryParams) ([]models.Job, int, error)
+	ListRecentJobs([]string, models.JobWindowParams) ([]models.Job, error)
 	GetJob(uuid.UUID) (models.Job, error)
 	GetJobStatus(uuid.UUID) (models.Job, error)
 	GetLog(uuid.UUID) (string, error)
@@ -84,20 +85,7 @@ func (j *JobServiceImpl) ListJobs(authList []string, params models.JobQueryParam
 		return jobs, 0, nil
 	}
 
-	authorizeAll := false
-	var taskIDs []uuid.UUID
-	for _, resourceName := range authList {
-		if resourceName == "*" {
-			authorizeAll = true
-			break
-		}
-		taskID, err := uuid.FromString(resourceName)
-		if err != nil {
-			continue
-		}
-		taskIDs = append(taskIDs, taskID)
-	}
-
+	authorizeAll, taskIDs := authorisedTaskIDs(authList)
 	if !authorizeAll && len(taskIDs) == 0 {
 		return jobs, 0, nil
 	}
@@ -123,7 +111,7 @@ func (j *JobServiceImpl) ListJobs(authList []string, params models.JobQueryParam
 		return nil, 0, fmt.Errorf("failed to count jobs: %w", err)
 	}
 
-	ordered := query.Select("id", "name", "task_id", "task_name", "owner", "start_time", "completion_time", "failed", "completed", "status", "fail_reason", "created_at", "updated_at").Order("created_at DESC")
+	ordered := query.Select("id", "name", "task_id", "task_name", "owner", "trigger", "start_time", "completion_time", "failed", "completed", "status", "fail_reason", "created_at", "updated_at").Order("created_at DESC")
 	if params.Limit > 0 {
 		ordered = ordered.Limit(params.Limit).Offset(params.Offset)
 	}
@@ -133,6 +121,59 @@ func (j *JobServiceImpl) ListJobs(authList []string, params models.JobQueryParam
 	}
 
 	return jobs, int(total), nil
+}
+
+// authorisedTaskIDs splits an authorisation list into "all tasks" or the
+// specific task IDs it names.
+func authorisedTaskIDs(authList []string) (bool, []uuid.UUID) {
+	var taskIDs []uuid.UUID
+	for _, resourceName := range authList {
+		if resourceName == "*" {
+			return true, nil
+		}
+		taskID, err := uuid.FromString(resourceName)
+		if err != nil {
+			continue
+		}
+		taskIDs = append(taskIDs, taskID)
+	}
+	return false, taskIDs
+}
+
+// listSummaryColumns leaves out stdout and json_data, which are only read per
+// job through GetJob.
+var listSummaryColumns = []string{
+	"id", "name", "task_id", "task_name", "owner", "trigger", "start_time",
+	"completion_time", "failed", "completed", "status", "fail_reason",
+	"created_at", "updated_at",
+}
+
+// ListRecentJobs returns job summaries for tasks in authList, newest first,
+// within the time window and limit given by params.
+func (j *JobServiceImpl) ListRecentJobs(authList []string, params models.JobWindowParams) ([]models.Job, error) {
+	authorizeAll, taskIDs := authorisedTaskIDs(authList)
+	if !authorizeAll && len(taskIDs) == 0 {
+		return []models.Job{}, nil
+	}
+
+	query := j.db.Model(&models.Job{}).Where("created_at >= ?", params.Since)
+	if !authorizeAll {
+		query = query.Where("task_id IN ?", taskIDs)
+	}
+	if params.TaskID != uuid.Nil {
+		query = query.Where("task_id = ?", params.TaskID)
+	}
+	if params.Status != "" {
+		query = query.Where("status = ?", params.Status)
+	}
+
+	var jobs []models.Job
+	err := query.Select(listSummaryColumns).Order("created_at DESC").Limit(params.Limit).Find(&jobs).Error
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch jobs: %w", err)
+	}
+
+	return jobs, nil
 }
 
 func (j *JobServiceImpl) GetJob(id uuid.UUID) (models.Job, error) {

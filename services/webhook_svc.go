@@ -162,7 +162,7 @@ func (w *WebhookServiceImpl) RunWebhook(meta models.AuditMetadata, id string, ex
 
 	audit.EventTarget = w.webhookTarget(webHook)
 
-	job, err := w.taskExecutor.ExecuteTask(meta.UserName, webHook.TaskID, extraVars)
+	job, err := w.taskExecutor.ExecuteTask(models.TriggerWebhook, meta.UserName, webHook.TaskID, extraVars)
 	if err != nil {
 		return models.Job{}, err
 	}

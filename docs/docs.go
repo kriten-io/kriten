@@ -4001,6 +4001,9 @@ const docTemplate = `{
                 "task_name": {
                     "type": "string"
                 },
+                "trigger": {
+                    "type": "string"
+                },
                 "updated_at": {
                     "type": "string"
                 }

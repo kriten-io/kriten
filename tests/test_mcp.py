@@ -192,6 +192,49 @@ class TestMcp:
         assert result["status"] in {"running", "completed", "failed"}
         assert "stdout" in result or result["status"] == "running"
 
+    @pytest.mark.crud
+    def test_list_jobs_shows_manual_run_without_output(self, api_client, api_base, mcp_url, random_name):
+        runner_id = self.create_runner(api_client, api_base, random_name)
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema={"type": "object"})
+
+        run = self.call_tool(api_client, mcp_url, "run_task", {"id": task_id, "extra_vars": {}})["result"]
+        assert not run.get("isError"), run
+        job_id = run["structuredContent"]["id"]
+
+        resp = self.call_tool(api_client, mcp_url, "list_jobs", {"task_id": task_id})
+        result = resp["result"]
+        assert not result.get("isError"), result
+        jobs = result["structuredContent"]["jobs"]
+
+        found = next((job for job in jobs if job["id"] == job_id), None)
+        assert found is not None, "the manual run should be listed"
+        assert found["trigger"] == "manual"
+        assert found["task_id"] == task_id
+        for job in jobs:
+            assert "stdout" not in job
+            assert "json_data" not in job
+
+    @pytest.mark.negative
+    def test_list_jobs_invalid_status_is_refused(self, api_client, mcp_url):
+        resp = self.call_tool(api_client, mcp_url, "list_jobs", {"status": "pending"})
+        result = resp["result"]
+        assert result["isError"] is True
+        assert "status" in result["content"][0]["text"]
+
+    @pytest.mark.negative
+    def test_list_jobs_bad_since_is_refused(self, api_client, mcp_url):
+        resp = self.call_tool(api_client, mcp_url, "list_jobs", {"since": "yesterday"})
+        result = resp["result"]
+        assert result["isError"] is True
+        assert "since" in result["content"][0]["text"]
+
+    @pytest.mark.negative
+    def test_list_jobs_limit_out_of_range_is_refused(self, api_client, mcp_url):
+        resp = self.call_tool(api_client, mcp_url, "list_jobs", {"limit": 101})
+        result = resp["result"]
+        assert result["isError"] is True
+        assert "limit" in result["content"][0]["text"]
+
 
 class TestMcpDisabled:
     @pytest.fixture(autouse=True)
