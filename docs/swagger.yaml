@@ -154,6 +154,8 @@ definitions:
         type: string
       task_name:
         type: string
+      trigger:
+        type: string
       updated_at:
         type: string
     type: object
@@ -290,8 +292,6 @@ definitions:
       schema:
         additionalProperties: {}
         type: object
-      synchronous:
-        type: boolean
       updated_at:
         type: string
     required:

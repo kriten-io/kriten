@@ -478,7 +478,7 @@ func (s *SchedulerServiceImpl) fire(sc models.Scheduler, now time.Time) {
 		return
 	}
 
-	if _, err := s.taskService.ExecuteTask(owner.Username, task.ID, string(extraVars)); err != nil {
+	if _, err := s.taskService.ExecuteTask(models.TriggerScheduler, owner.Username, task.ID, string(extraVars)); err != nil {
 		s.recordError(sc, err)
 		return
 	}

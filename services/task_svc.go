@@ -2,7 +2,6 @@ package services
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,12 +20,10 @@ import (
 	uuid "github.com/satori/go.uuid"
 	"golang.org/x/exp/slices"
 	"gorm.io/gorm"
-
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 type TaskExecutor interface {
-	ExecuteTask(string, uuid.UUID, string) (models.Job, error)
+	ExecuteTask(trigger string, username string, taskID uuid.UUID, extraVars string) (models.Job, error)
 }
 
 type TaskService interface {
@@ -170,7 +167,6 @@ func (t *TaskServiceImpl) CreateTask(meta models.AuditMetadata, task models.Task
 		Description: task.Description,
 		RunnerID:    task.RunnerID,
 		Command:     task.Command,
-		Synchronous: task.Synchronous,
 	}
 
 	res := t.db.Create(&newTask)
@@ -220,7 +216,6 @@ func (t *TaskServiceImpl) UpdateTask(meta models.AuditMetadata, id uuid.UUID, ta
 	existing.Description = task.Description
 	existing.RunnerID = task.RunnerID
 	existing.Command = task.Command
-	existing.Synchronous = task.Synchronous
 
 	if res := t.db.Save(existing); res.Error != nil {
 		return nil, fmt.Errorf("task '%s': %w", existing.Name, res.Error)
@@ -379,7 +374,7 @@ func (t *TaskServiceImpl) RunTask(meta models.AuditMetadata, username string, ta
 	audit := t.auditService.InitialiseAuditLog(meta, "run", "tasks", AuditTarget("id", taskID.String()))
 	defer func() { t.auditService.CreateAudit(audit) }()
 
-	job, err := t.executeTask(username, taskID, extraVars)
+	job, err := t.executeTask(models.TriggerManual, username, taskID, extraVars)
 	if err != nil {
 		return models.Job{}, err
 	}
@@ -389,12 +384,11 @@ func (t *TaskServiceImpl) RunTask(meta models.AuditMetadata, username string, ta
 	return job, nil
 }
 
-func (t *TaskServiceImpl) ExecuteTask(username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
-	return t.executeTask(username, taskID, extraVars)
+func (t *TaskServiceImpl) ExecuteTask(trigger string, username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
+	return t.executeTask(trigger, username, taskID, extraVars)
 }
 
-func (t *TaskServiceImpl) executeTask(username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
-	ctx := context.Background()
+func (t *TaskServiceImpl) executeTask(trigger string, username string, taskID uuid.UUID, extraVars string) (models.Job, error) {
 	var jobStatus models.Job
 
 	task, err := t.getTaskByID(taskID)
@@ -496,6 +490,7 @@ func (t *TaskServiceImpl) executeTask(username string, taskID uuid.UUID, extraVa
 		TaskID:    task.ID,
 		TaskName:  taskName,
 		Owner:     username,
+		Trigger:   trigger,
 		Status:    "running",
 		StartTime: job.CreationTimestamp.Format(time.UnixDate),
 	})
@@ -510,34 +505,6 @@ func (t *TaskServiceImpl) executeTask(username string, taskID uuid.UUID, extraVa
 			_ = helpers.DeleteSecret(t.config.Kube, tokenSecret)
 		}
 		return jobStatus, fmt.Errorf("task '%s' store job: %w", taskName, err)
-	}
-
-	if task.Synchronous {
-		waitErr := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 20*time.Second, false,
-			func(conditionCtx context.Context) (done bool, err error) {
-
-				job, err := helpers.GetJob(t.config.Kube, jobName)
-
-				if err != nil {
-					fmt.Println(err)
-					return false, err
-				}
-
-				if job.Status.Succeeded != 0 || job.Status.Failed != 0 {
-					return true, nil
-				}
-
-				return false, nil
-			})
-		if waitErr != nil {
-			fmt.Printf("job '%s' wait: %v\n", jobName, waitErr)
-		}
-
-		if err := t.JobService.RefreshJob(storedJob.ID); err != nil {
-			return jobStatus, err
-		}
-
-		return t.JobService.GetJob(storedJob.ID)
 	}
 
 	return storedJob, nil

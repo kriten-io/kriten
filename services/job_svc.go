@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kriten-io/kriten/config"
 	"github.com/kriten-io/kriten/helpers"
@@ -15,12 +17,16 @@ import (
 
 	uuid "github.com/satori/go.uuid"
 	"gorm.io/gorm"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 type JobService interface {
 	ListJobs([]string, models.JobQueryParams) ([]models.Job, int, error)
+	ListRecentJobs([]string, models.JobWindowParams) ([]models.Job, error)
 	GetJob(uuid.UUID) (models.Job, error)
+	GetJobStatus(uuid.UUID) (models.Job, error)
 	GetLog(uuid.UUID) (string, error)
 	StoreJob(models.Job) (models.Job, error)
 	RefreshJob(uuid.UUID) error
@@ -31,18 +37,27 @@ type JobServiceImpl struct {
 	db        *gorm.DB
 	config    config.Config
 	queue     chan uuid.UUID
-	inFlight  map[uuid.UUID]struct{}
-	mu        sync.Mutex
+	replicaID string
 	startOnce sync.Once
 }
 
 func NewJobService(database *gorm.DB, config config.Config) JobService {
 	return &JobServiceImpl{
-		db:       database,
-		config:   config,
-		queue:    make(chan uuid.UUID, 64),
-		inFlight: make(map[uuid.UUID]struct{}),
+		db:        database,
+		config:    config,
+		queue:     make(chan uuid.UUID, 64),
+		replicaID: newReplicaID(),
 	}
+}
+
+// newReplicaID identifies this API process in job claims. The hostname is the
+// pod name in Kubernetes; the suffix keeps restarted processes distinct.
+func newReplicaID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "kriten"
+	}
+	return host + "-" + uuid.NewV4().String()[:8]
 }
 
 func findDelimitedString(str string) ([]byte, error) {
@@ -70,20 +85,7 @@ func (j *JobServiceImpl) ListJobs(authList []string, params models.JobQueryParam
 		return jobs, 0, nil
 	}
 
-	authorizeAll := false
-	var taskIDs []uuid.UUID
-	for _, resourceName := range authList {
-		if resourceName == "*" {
-			authorizeAll = true
-			break
-		}
-		taskID, err := uuid.FromString(resourceName)
-		if err != nil {
-			continue
-		}
-		taskIDs = append(taskIDs, taskID)
-	}
-
+	authorizeAll, taskIDs := authorisedTaskIDs(authList)
 	if !authorizeAll && len(taskIDs) == 0 {
 		return jobs, 0, nil
 	}
@@ -109,7 +111,7 @@ func (j *JobServiceImpl) ListJobs(authList []string, params models.JobQueryParam
 		return nil, 0, fmt.Errorf("failed to count jobs: %w", err)
 	}
 
-	ordered := query.Select("id", "name", "task_id", "task_name", "owner", "start_time", "completion_time", "failed", "completed", "status", "fail_reason", "created_at", "updated_at").Order("created_at DESC")
+	ordered := query.Select("id", "name", "task_id", "task_name", "owner", "trigger", "start_time", "completion_time", "failed", "completed", "status", "fail_reason", "created_at", "updated_at").Order("created_at DESC")
 	if params.Limit > 0 {
 		ordered = ordered.Limit(params.Limit).Offset(params.Offset)
 	}
@@ -121,10 +123,80 @@ func (j *JobServiceImpl) ListJobs(authList []string, params models.JobQueryParam
 	return jobs, int(total), nil
 }
 
+// authorisedTaskIDs splits an authorisation list into "all tasks" or the
+// specific task IDs it names.
+func authorisedTaskIDs(authList []string) (bool, []uuid.UUID) {
+	var taskIDs []uuid.UUID
+	for _, resourceName := range authList {
+		if resourceName == "*" {
+			return true, nil
+		}
+		taskID, err := uuid.FromString(resourceName)
+		if err != nil {
+			continue
+		}
+		taskIDs = append(taskIDs, taskID)
+	}
+	return false, taskIDs
+}
+
+// listSummaryColumns leaves out stdout and json_data, which are only read per
+// job through GetJob.
+var listSummaryColumns = []string{
+	"id", "name", "task_id", "task_name", "owner", "trigger", "start_time",
+	"completion_time", "failed", "completed", "status", "fail_reason",
+	"created_at", "updated_at",
+}
+
+// ListRecentJobs returns job summaries for tasks in authList, newest first,
+// within the time window and limit given by params.
+func (j *JobServiceImpl) ListRecentJobs(authList []string, params models.JobWindowParams) ([]models.Job, error) {
+	authorizeAll, taskIDs := authorisedTaskIDs(authList)
+	if !authorizeAll && len(taskIDs) == 0 {
+		return []models.Job{}, nil
+	}
+
+	query := j.db.Model(&models.Job{}).Where("created_at >= ?", params.Since)
+	if !authorizeAll {
+		query = query.Where("task_id IN ?", taskIDs)
+	}
+	if params.TaskID != uuid.Nil {
+		query = query.Where("task_id = ?", params.TaskID)
+	}
+	if params.Status != "" {
+		query = query.Where("status = ?", params.Status)
+	}
+
+	var jobs []models.Job
+	err := query.Select(listSummaryColumns).Order("created_at DESC").Limit(params.Limit).Find(&jobs).Error
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch jobs: %w", err)
+	}
+
+	return jobs, nil
+}
+
 func (j *JobServiceImpl) GetJob(id uuid.UUID) (models.Job, error) {
 	var job models.Job
 
 	res := j.db.Where("id = ?", id).First(&job)
+	if res.Error != nil {
+		if errors.Is(res.Error, gorm.ErrRecordNotFound) {
+			return job, fmt.Errorf("job '%s': %w", id, ErrSvcObjNotFound)
+		}
+		return job, fmt.Errorf("failed to get job '%s': %w", id, res.Error)
+	}
+
+	return job, nil
+}
+
+// GetJobStatus returns a job without its stdout and json_data, for frequent
+// polling.
+func (j *JobServiceImpl) GetJobStatus(id uuid.UUID) (models.Job, error) {
+	var job models.Job
+
+	res := j.db.Select("id", "name", "task_id", "status", "failed", "completed", "fail_reason", "completion_time").
+		Where("id = ?", id).First(&job)
 	if res.Error != nil {
 		if errors.Is(res.Error, gorm.ErrRecordNotFound) {
 			return job, fmt.Errorf("job '%s': %w", id, ErrSvcObjNotFound)
@@ -199,47 +271,78 @@ func (j *JobServiceImpl) StartWorkers() {
 	})
 }
 
+// enqueueRunningJobs claims a batch of running jobs for this replica and hands
+// them to the local worker queue. Claims are rows in Postgres, so replicas
+// never refresh the same job at the same time.
 func (j *JobServiceImpl) enqueueRunningJobs() {
-	var jobs []models.Job
-
-	if err := j.db.Select("id").Where("status = ?", "running").Order("updated_at ASC").Find(&jobs).Error; err != nil {
-		log.Printf("failed to list running jobs: %v", err)
+	ids, err := j.claimRunningJobs(cap(j.queue))
+	if err != nil {
+		log.Printf("failed to claim running jobs: %v", err)
 		return
 	}
 
-	for _, job := range jobs {
-		j.mu.Lock()
-		if _, exists := j.inFlight[job.ID]; exists {
-			j.mu.Unlock()
-			continue
-		}
-		j.inFlight[job.ID] = struct{}{}
-		j.mu.Unlock()
-
+	for _, id := range ids {
 		select {
-		case j.queue <- job.ID:
+		case j.queue <- id:
 		default:
-			j.release(job.ID)
+			j.releaseClaim(id)
 		}
 	}
+}
+
+// claimRunningJobs marks up to limit running jobs as claimed by this replica.
+// A job is claimable when it has no claim or its lease has expired, so a
+// crashed replica's jobs are picked up once the lease runs out.
+func (j *JobServiceImpl) claimRunningJobs(limit int) ([]uuid.UUID, error) {
+	var rawIDs []string
+
+	err := j.db.Raw(`
+		UPDATE jobs SET claimed_by = ?, claimed_until = NOW() + make_interval(secs => ?)
+		WHERE id IN (
+			SELECT id FROM jobs
+			WHERE status = ? AND (claimed_until IS NULL OR claimed_until < NOW())
+			ORDER BY updated_at ASC
+			LIMIT ?
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id`,
+		j.replicaID, j.config.Jobs.ClaimLease, "running", limit,
+	).Scan(&rawIDs).Error
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]uuid.UUID, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		id, err := uuid.FromString(raw)
+		if err != nil {
+			continue
+		}
+		ids = append(ids, id)
+	}
+
+	return ids, nil
 }
 
 func (j *JobServiceImpl) worker() {
 	for id := range j.queue {
-		func() {
-			defer j.release(id)
-
-			if err := j.refreshJob(id); err != nil {
-				log.Printf("failed to refresh job '%s': %v", id, err)
-			}
-		}()
+		if err := j.refreshJob(id); err != nil {
+			log.Printf("failed to refresh job '%s': %v", id, err)
+		}
+		j.releaseClaim(id)
 	}
 }
 
-func (j *JobServiceImpl) release(id uuid.UUID) {
-	j.mu.Lock()
-	delete(j.inFlight, id)
-	j.mu.Unlock()
+// releaseClaim clears this replica's claim so the job is polled again on the
+// next interval. The replica check protects a claim taken over after a lease
+// expired.
+func (j *JobServiceImpl) releaseClaim(id uuid.UUID) {
+	err := j.db.Model(&models.Job{}).
+		Where("id = ? AND claimed_by = ?", id, j.replicaID).
+		Updates(map[string]interface{}{"claimed_by": "", "claimed_until": nil}).Error
+	if err != nil {
+		log.Printf("failed to release claim on job '%s': %v", id, err)
+	}
 }
 
 func (j *JobServiceImpl) refreshJob(id uuid.UUID) error {
@@ -317,7 +420,7 @@ func (j *JobServiceImpl) getJobFromK8s(jobName string) (models.Job, error) {
 	}
 	jobStatus.Failed = job.Status.Failed
 	jobStatus.Completed = job.Status.Succeeded
-	jobStatus.Status = jobStatusFromK8s(job.Status.Failed, job.Status.Succeeded)
+	jobStatus.Status = jobStatusFromK8s(job)
 
 	labelSelector := fmt.Sprintf("job-name=%s", jobName)
 
@@ -331,38 +434,14 @@ func (j *JobServiceImpl) getJobFromK8s(jobName string) (models.Job, error) {
 	}
 
 	for i := range pods.Items {
-		for c := range pods.Items[i].Status.InitContainerStatuses {
-			if !pods.Items[i].Status.InitContainerStatuses[c].Ready {
-				state := pods.Items[i].Status.InitContainerStatuses[c].State
-				if state.Waiting != nil {
-					if state.Waiting.Reason == "ImagePullBackOff" {
-						jobStatus.FailReason = "failed to pull init container image from container registry."
-						return jobStatus, nil
-					}
-				}
-				if state.Terminated != nil && state.Terminated.ExitCode != 0 {
-					if state.Terminated.Reason == "Error" {
-						jobStatus.FailReason = "failed to clone repo: wrong repo url or incorrect credentials."
-						return jobStatus, nil
-					}
-					return jobStatus, fmt.Errorf("init container failed with exit code %d (reason: %s)", state.Terminated.ExitCode, state.Terminated.Reason)
-				}
-			}
+		reason, imagePullFailed := podFailure(&pods.Items[i])
+		if imagePullFailed {
+			// The container never started, so there are no logs to read.
+			jobStatus.FailReason = reason
+			return jobStatus, nil
 		}
-		for c := range pods.Items[i].Status.ContainerStatuses {
-			if !pods.Items[i].Status.ContainerStatuses[c].Ready {
-				state := pods.Items[i].Status.ContainerStatuses[c].State
-				if state.Waiting != nil {
-					if state.Waiting.Reason == "ImagePullBackOff" {
-						jobStatus.FailReason = "failed to pull application container image from container registry."
-						return jobStatus, nil
-					}
-				}
-				if state.Terminated != nil && state.Terminated.ExitCode != 0 {
-					jobStatus.FailReason = fmt.Sprintf("application container failed with exit code %d (reason: %s)", state.Terminated.ExitCode, state.Terminated.Reason)
-					return jobStatus, nil
-				}
-			}
+		if reason != "" {
+			jobStatus.FailReason = reason
 		}
 	}
 
@@ -377,7 +456,61 @@ func (j *JobServiceImpl) getJobFromK8s(jobName string) (models.Job, error) {
 		jobStatus.JsonData = parseJobJSON(jobStatus.Stdout)
 	}
 
+	jobStatus.Stdout = truncateStdoutTail(jobStatus.Stdout)
+
 	return jobStatus, nil
+}
+
+// podFailure returns the reason a pod's init or application container failed.
+// It returns an empty reason when no container failed. imagePullFailed reports
+// that a container could not start because its image could not be pulled.
+func podFailure(pod *corev1.Pod) (reason string, imagePullFailed bool) {
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.Ready {
+			continue
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ImagePullBackOff" {
+			return "failed to pull init container image from container registry.", true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			if t.Reason == "Error" {
+				reason = "failed to clone repo: wrong repo url or incorrect credentials."
+			} else {
+				reason = fmt.Sprintf("init container failed with exit code %d (reason: %s)", t.ExitCode, t.Reason)
+			}
+		}
+	}
+
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Ready {
+			continue
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ImagePullBackOff" {
+			return "failed to pull application container image from container registry.", true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			reason = fmt.Sprintf("application container failed with exit code %d (reason: %s)", t.ExitCode, t.Reason)
+		}
+	}
+
+	return reason, false
+}
+
+// jobStdoutMaxBytes caps the stdout stored for a job. The end of the output is
+// kept, because tracebacks and final errors are printed last.
+const jobStdoutMaxBytes = 1 << 20
+
+func truncateStdoutTail(stdout string) string {
+	if len(stdout) <= jobStdoutMaxBytes {
+		return stdout
+	}
+
+	start := len(stdout) - jobStdoutMaxBytes
+	for start < len(stdout) && !utf8.RuneStart(stdout[start]) {
+		start++
+	}
+
+	return fmt.Sprintf("[output truncated: showing last %d bytes]\n", len(stdout)-start) + stdout[start:]
 }
 
 func (j *JobServiceImpl) getK8sLog(jobName string) (string, error) {
@@ -418,14 +551,19 @@ func (j *JobServiceImpl) getK8sLog(jobName string) (string, error) {
 	return logs, nil
 }
 
-func jobStatusFromK8s(failed int32, completed int32) string {
-	if failed == 0 && completed == 0 {
-		return "running"
-	}
-	if completed != 0 {
+// jobStatusFromK8s reports a job as failed only when Kubernetes gives up on it,
+// after backoffLimit retries. A single failed pod that is being retried is
+// still running.
+func jobStatusFromK8s(job *batchv1.Job) string {
+	if job.Status.Succeeded != 0 {
 		return "completed"
 	}
-	return "failed"
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return "failed"
+		}
+	}
+	return "running"
 }
 
 func parseJobJSON(stdout string) map[string]interface{} {

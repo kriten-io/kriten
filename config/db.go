@@ -23,20 +23,30 @@ func redactLegacyTokenAudits(db *gorm.DB) {
 	}
 }
 
+// schemaMigrationLockKey is the Postgres advisory lock taken while migrating, so
+// replicas starting together migrate one at a time.
+const schemaMigrationLockKey = 7273610001
+
 func InitDB(db *gorm.DB, rp string) {
-	err := db.AutoMigrate(
-		&models.AuditLog{},
-		&models.Group{},
-		&models.Role{},
-		&models.User{},
-		&models.ApiToken{},
-		&models.Webhook{},
-		&models.Runner{},
-		&models.RunnerSecret{},
-		&models.Task{},
-		&models.Job{},
-		&models.Scheduler{},
-	)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", schemaMigrationLockKey).Error; err != nil {
+			return err
+		}
+
+		return tx.AutoMigrate(
+			&models.AuditLog{},
+			&models.Group{},
+			&models.Role{},
+			&models.User{},
+			&models.ApiToken{},
+			&models.Webhook{},
+			&models.Runner{},
+			&models.RunnerSecret{},
+			&models.Task{},
+			&models.Job{},
+			&models.Scheduler{},
+		)
+	})
 	if err != nil {
 		log.Println("Error during Postgres AutoMigrate")
 		log.Println(err)

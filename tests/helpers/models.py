@@ -32,7 +32,6 @@ class Task:
     command: str
     runner_id: str
     schema: dict[str, Any] = field(default_factory=dict)
-    synchronous: bool = False
     id: str = ""
 
 

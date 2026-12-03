@@ -4001,6 +4001,9 @@ const docTemplate = `{
                 "task_name": {
                     "type": "string"
                 },
+                "trigger": {
+                    "type": "string"
+                },
                 "updated_at": {
                     "type": "string"
                 }
@@ -4207,9 +4210,6 @@ const docTemplate = `{
                 "schema": {
                     "type": "object",
                     "additionalProperties": {}
-                },
-                "synchronous": {
-                    "type": "boolean"
                 },
                 "updated_at": {
                     "type": "string"

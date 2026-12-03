@@ -48,7 +48,6 @@ type AgentTask struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Schema      map[string]any `json:"schema"`
-	Synchronous bool           `json:"synchronous"`
 }
 
 type AgentTaskList struct {
@@ -69,6 +68,33 @@ type AgentGetJobInput struct {
 	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"seconds to wait for a running job to finish, up to the server's configured maximum (default 0)"`
 }
 
+type AgentListJobsInput struct {
+	TaskID string `json:"task_id,omitempty" jsonschema:"only list runs of this task id"`
+	Status string `json:"status,omitempty" jsonschema:"only list runs with this status: running, completed or failed"`
+	Since  string `json:"since,omitempty" jsonschema:"RFC3339 timestamp; only list runs created at or after it (default 24 hours ago)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"maximum runs to return, newest first (default 20, maximum 100)"`
+}
+
+// AgentJobSummary omits stdout and json_data. get_job returns those for one job.
+type AgentJobSummary struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	TaskID         string `json:"task_id"`
+	TaskName       string `json:"task_name"`
+	Status         string `json:"status"`
+	Trigger        string `json:"trigger,omitempty"`
+	Owner          string `json:"owner"`
+	StartTime      string `json:"start_time,omitempty"`
+	CompletionTime string `json:"completion_time,omitempty"`
+	Completed      int32  `json:"completed"`
+	Failed         int32  `json:"failed"`
+	FailReason     string `json:"failed_reason,omitempty"`
+}
+
+type AgentJobList struct {
+	Jobs []AgentJobSummary `json:"jobs"`
+}
+
 type AgentJobResult struct {
 	ID              string         `json:"id"`
 	Name            string         `json:"name"`
@@ -85,6 +111,12 @@ type AgentJobResult struct {
 }
 
 const mcpServerName = "kriten"
+
+const (
+	mcpListJobsDefaultLimit  = 20
+	mcpListJobsMaxLimit      = 100
+	mcpListJobsDefaultWindow = 24 * time.Hour
+)
 
 func NewMcpService(ts TaskService, js JobService, as AuthService, cfg config.MCPConfig) McpService {
 	s := &McpServiceImpl{
@@ -111,7 +143,7 @@ func (m *McpServiceImpl) Handler() http.Handler {
 
 func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: mcpServerName, Version: "v1.0.0"}, &mcp.ServerOptions{
-		Instructions: "Discover tasks with list_tasks and get_task. Each task's schema describes the extra vars to pass to run_task. Only tasks with a schema are available. run_task returns a job id; call get_job with that id to read the result.",
+		Instructions: "Discover tasks with list_tasks and get_task. Each task's schema describes the extra vars to pass to run_task. Only tasks with a schema are available. run_task returns a job id; call get_job with that id to read the result. Use list_jobs to find earlier and scheduled runs of a task, then get_job for the output of a run.",
 	})
 
 	caller, authenticated := callerFromContext(ctx)
@@ -146,7 +178,7 @@ func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "run_task",
-		Description: "Run a task with extra_vars that must match the task's input schema. Returns the created job id and status. Use get_job with the id to read the result. Synchronous tasks wait for completion before returning.",
+		Description: "Run a task with extra_vars that must match the task's input schema. Returns the created job id and status. Use get_job with the id to read the result.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in AgentRunTaskInput) (*mcp.CallToolResult, AgentJobResult, error) {
 		if !authenticated {
 			return nil, AgentJobResult{}, ErrSvcForbidden
@@ -172,7 +204,101 @@ func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 		return nil, job, nil
 	})
 
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_jobs",
+		Description: "List recent runs of tasks you can execute, newest first, with status, counts, failure reason, owner and trigger (manual, scheduler or webhook). Filter by task_id, status, and since (RFC3339, default 24 hours ago); limit defaults to 20 and is capped at 100. Summaries only: use get_job for stdout and json_data.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in AgentListJobsInput) (*mcp.CallToolResult, AgentJobList, error) {
+		if !authenticated {
+			return nil, AgentJobList{}, ErrSvcForbidden
+		}
+		jobs, err := m.listJobs(caller, in)
+		if err != nil {
+			return nil, AgentJobList{}, err
+		}
+		return nil, AgentJobList{Jobs: jobs}, nil
+	})
+
 	return server
+}
+
+// listJobs returns run summaries for the caller's tasks. Visibility follows the
+// same rules as GET /jobs: a run is visible when the caller can execute or read
+// its task. Filtering by task_id requires the same permission for that task.
+func (m *McpServiceImpl) listJobs(caller models.AuditMetadata, in AgentListJobsInput) ([]AgentJobSummary, error) {
+	params := models.JobWindowParams{
+		Status: in.Status,
+		Since:  time.Now().Add(-mcpListJobsDefaultWindow),
+		Limit:  mcpListJobsDefaultLimit,
+	}
+
+	switch in.Status {
+	case "", "running", "completed", "failed":
+	default:
+		return nil, fmt.Errorf("status must be running, completed or failed")
+	}
+
+	if in.Limit < 0 || in.Limit > mcpListJobsMaxLimit {
+		return nil, fmt.Errorf("limit must be between 1 and %d", mcpListJobsMaxLimit)
+	}
+	if in.Limit > 0 {
+		params.Limit = in.Limit
+	}
+
+	if in.Since != "" {
+		since, err := time.Parse(time.RFC3339, in.Since)
+		if err != nil {
+			return nil, fmt.Errorf("since must be an RFC3339 timestamp")
+		}
+		params.Since = since
+	}
+
+	if in.TaskID != "" {
+		taskID, err := uuid.FromString(in.TaskID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid task id format")
+		}
+		if err := m.authorise(caller, taskID, "read"); err != nil {
+			return nil, err
+		}
+		params.TaskID = taskID
+	}
+
+	authList, err := m.authService.GetAuthorizationList(&models.Authorization{
+		UserID:   caller.UserID,
+		Provider: caller.Provider,
+		Resource: "jobs",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get job authorisations: %w", err)
+	}
+
+	jobs, err := m.jobService.ListRecentJobs(authList, params)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]AgentJobSummary, 0, len(jobs))
+	for _, job := range jobs {
+		result = append(result, toAgentJobSummary(job))
+	}
+	return result, nil
+}
+
+func toAgentJobSummary(job models.Job) AgentJobSummary {
+	return AgentJobSummary{
+		ID:             job.ID.String(),
+		Name:           job.Name,
+		TaskID:         job.TaskID.String(),
+		TaskName:       job.TaskName,
+		Status:         job.Status,
+		Trigger:        job.Trigger,
+		Owner:          job.Owner,
+		StartTime:      job.StartTime,
+		CompletionTime: job.CompletionTime,
+		Completed:      job.Completed,
+		Failed:         job.Failed,
+		FailReason:     job.FailReason,
+	}
 }
 
 // listTasks returns the caller's tasks that have a schema. Visibility follows
@@ -337,7 +463,6 @@ func toAgentTask(task *models.Task) AgentTask {
 		Name:        task.Name,
 		Description: task.Description,
 		Schema:      task.Schema,
-		Synchronous: task.Synchronous,
 	}
 }
 
