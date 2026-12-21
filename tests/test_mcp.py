@@ -95,23 +95,26 @@ class TestMcp:
 
         tools = self.rpc(api_client, mcp_url, "tools/list", req_id=2)["result"]["tools"]
         names = {tool["name"] for tool in tools}
-        assert {"list_tasks", "get_task", "run_task"} <= names
+        assert {"list_tasks", "search_tasks", "get_task", "run_task"} <= names
 
     @pytest.mark.smoke
-    def test_list_tasks_only_returns_tasks_with_schema(self, api_client, api_base, mcp_url, random_name):
+    def test_list_tasks_only_returns_tasks_with_description(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
         with_schema = f"{random_name}-schema"
-        without_schema = f"{random_name}-plain"
+        schemaless = f"{random_name}-plain"
+        without_description = f"{random_name}-nodesc"
         task_id = self.create_task(api_client, api_base, with_schema, runner_id, schema=SCHEMA,
                                    description="Restart the web service")
-        self.create_task(api_client, api_base, without_schema, runner_id)
+        self.create_task(api_client, api_base, schemaless, runner_id, description="Ping the host")
+        self.create_task(api_client, api_base, without_description, runner_id, schema=SCHEMA)
 
         resp = self.call_tool(api_client, mcp_url, "list_tasks", {})
         assert "error" not in resp
         tasks = resp["result"]["structuredContent"]["tasks"]
         names = {task["name"] for task in tasks}
         assert with_schema in names
-        assert without_schema not in names
+        assert schemaless in names
+        assert without_description not in names
 
         found = next(task for task in tasks if task["name"] == with_schema)
         assert found["id"] == task_id
@@ -120,10 +123,14 @@ class TestMcp:
         assert "command" not in found
         assert "runner_id" not in found
 
+        plain = next(task for task in tasks if task["name"] == schemaless)
+        assert "schema" not in plain
+
     @pytest.mark.smoke
     def test_get_task_returns_schema(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
-        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema=SCHEMA)
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema=SCHEMA,
+                                   description="Restart the web service")
 
         resp = self.call_tool(api_client, mcp_url, "get_task", {"id": task_id})
         result = resp["result"]
@@ -132,25 +139,36 @@ class TestMcp:
         assert result["structuredContent"]["schema"]["required"] == ["env"]
 
     @pytest.mark.negative
-    def test_get_task_without_schema_is_refused(self, api_client, api_base, mcp_url, random_name):
+    def test_get_task_without_description_is_refused(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
-        task_id = self.create_task(api_client, api_base, random_name, runner_id)
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema=SCHEMA)
 
         resp = self.call_tool(api_client, mcp_url, "get_task", {"id": task_id})
         assert resp["result"]["isError"] is True
 
     @pytest.mark.negative
-    def test_run_task_without_schema_is_refused(self, api_client, api_base, mcp_url, random_name):
+    def test_run_task_without_description_is_refused(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
-        task_id = self.create_task(api_client, api_base, random_name, runner_id)
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, description="   ")
 
         resp = self.call_tool(api_client, mcp_url, "run_task", {"id": task_id, "extra_vars": {}})
         assert resp["result"]["isError"] is True
 
+    @pytest.mark.crud
+    def test_run_task_without_schema_accepts_any_extra_vars(self, api_client, api_base, mcp_url, random_name):
+        runner_id = self.create_runner(api_client, api_base, random_name)
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, description="Ping the host")
+
+        run = self.call_tool(api_client, mcp_url, "run_task",
+                             {"id": task_id, "extra_vars": {"anything": ["goes"]}})["result"]
+        assert not run.get("isError"), run
+        assert run["structuredContent"]["status"] in {"running", "completed", "failed"}
+
     @pytest.mark.negative
     def test_run_task_invalid_extra_vars_is_refused(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
-        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema=SCHEMA)
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema=SCHEMA,
+                                   description="Restart the web service")
 
         resp = self.call_tool(api_client, mcp_url, "run_task", {"id": task_id, "extra_vars": {}})
         result = resp["result"]
@@ -178,7 +196,7 @@ class TestMcp:
     def test_run_then_get_job_result(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
         task_id = self.create_task(api_client, api_base, random_name, runner_id,
-                                   schema={"type": "object"})
+                                   schema={"type": "object"}, description="Echo a value")
 
         run = self.call_tool(api_client, mcp_url, "run_task", {"id": task_id, "extra_vars": {}})["result"]
         assert not run.get("isError"), run
@@ -195,7 +213,8 @@ class TestMcp:
     @pytest.mark.crud
     def test_list_jobs_shows_manual_run_without_output(self, api_client, api_base, mcp_url, random_name):
         runner_id = self.create_runner(api_client, api_base, random_name)
-        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema={"type": "object"})
+        task_id = self.create_task(api_client, api_base, random_name, runner_id, schema={"type": "object"},
+                                   description="Echo a value")
 
         run = self.call_tool(api_client, mcp_url, "run_task", {"id": task_id, "extra_vars": {}})["result"]
         assert not run.get("isError"), run
