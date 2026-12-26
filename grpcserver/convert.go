@@ -34,7 +34,6 @@ func toStatus(err error) error {
 	case errors.Is(err, services.ErrSvcObjNameK8sConfMap),
 		errors.Is(err, services.ErrSvcTaskSchemaValidation),
 		errors.Is(err, services.ErrSvcTaskNoRunner),
-		errors.Is(err, services.ErrSvcTaskNoSchema),
 		errors.Is(err, services.ErrSvcDBDuplicatedKey),
 		errors.Is(err, services.ErrSvcDeleteBuiltin),
 		errors.Is(err, services.ErrSvcAuthProviderMismatch),

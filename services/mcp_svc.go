@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -47,11 +49,27 @@ type AgentTask struct {
 	ID          string         `json:"id"`
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
-	Schema      map[string]any `json:"schema"`
+	Schema      map[string]any `json:"schema,omitempty"`
 }
 
 type AgentTaskList struct {
 	Tasks []AgentTask `json:"tasks"`
+}
+
+type AgentSearchTasksInput struct {
+	Query string `json:"query" jsonschema:"words describing the task; a task matches when any word appears in its name or description"`
+	Limit int    `json:"limit,omitempty" jsonschema:"maximum tasks to return, best match first (default 10, maximum 50)"`
+}
+
+// AgentTaskMatch is a search hit. The schema is left out; use get_task for it.
+type AgentTaskMatch struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type AgentTaskSearchList struct {
+	Tasks []AgentTaskMatch `json:"tasks"`
 }
 
 type AgentTaskIDInput struct {
@@ -118,6 +136,13 @@ const (
 	mcpListJobsDefaultWindow = 24 * time.Hour
 )
 
+const (
+	mcpSearchTasksDefaultLimit = 10
+	mcpSearchTasksMaxLimit     = 50
+	mcpSearchNameWeight        = 2
+	mcpSearchDescriptionWeight = 1
+)
+
 func NewMcpService(ts TaskService, js JobService, as AuthService, cfg config.MCPConfig) McpService {
 	s := &McpServiceImpl{
 		taskService: ts,
@@ -143,14 +168,14 @@ func (m *McpServiceImpl) Handler() http.Handler {
 
 func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: mcpServerName, Version: "v1.0.0"}, &mcp.ServerOptions{
-		Instructions: "Discover tasks with list_tasks and get_task. Each task's schema describes the extra vars to pass to run_task. Only tasks with a schema are available. run_task returns a job id; call get_job with that id to read the result. Use list_jobs to find earlier and scheduled runs of a task, then get_job for the output of a run.",
+		Instructions: "Discover tasks with list_tasks and get_task. Only tasks with a description are available. When a task has a schema, it describes the extra vars to pass to run_task. run_task returns a job id; call get_job with that id to read the result. Use list_jobs to find earlier and scheduled runs of a task, then get_job for the output of a run.",
 	})
 
 	caller, authenticated := callerFromContext(ctx)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_tasks",
-		Description: "List tasks available to you that have a schema, including their descriptions and input schemas.",
+		Description: "List tasks available to you that have a description, including their descriptions and input schemas where they have one.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, AgentTaskList, error) {
 		if !authenticated {
 			return nil, AgentTaskList{}, ErrSvcForbidden
@@ -163,8 +188,22 @@ func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "search_tasks",
+		Description: "Search tasks you can run by words in their name or description. Returns up to 10 matches (maximum 50), best match first, with id, name and description. Use get_task with an id for the input schema before run_task.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in AgentSearchTasksInput) (*mcp.CallToolResult, AgentTaskSearchList, error) {
+		if !authenticated {
+			return nil, AgentTaskSearchList{}, ErrSvcForbidden
+		}
+		tasks, err := m.searchTasks(caller, in)
+		if err != nil {
+			return nil, AgentTaskSearchList{}, err
+		}
+		return nil, AgentTaskSearchList{Tasks: tasks}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_task",
-		Description: "Get one task with its description and input schema. Use the schema to build extra_vars for run_task.",
+		Description: "Get one task with its description and input schema, if it has one. Use the schema to build extra_vars for run_task.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in AgentTaskIDInput) (*mcp.CallToolResult, AgentTask, error) {
 		if !authenticated {
 			return nil, AgentTask{}, ErrSvcForbidden
@@ -178,7 +217,7 @@ func (m *McpServiceImpl) newServer(ctx context.Context) *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "run_task",
-		Description: "Run a task with extra_vars that must match the task's input schema. Returns the created job id and status. Use get_job with the id to read the result.",
+		Description: "Run a task with extra_vars. When the task has an input schema, extra_vars must match it. Returns the created job id and status. Use get_job with the id to read the result.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in AgentRunTaskInput) (*mcp.CallToolResult, AgentJobResult, error) {
 		if !authenticated {
 			return nil, AgentJobResult{}, ErrSvcForbidden
@@ -301,9 +340,24 @@ func toAgentJobSummary(job models.Job) AgentJobSummary {
 	}
 }
 
-// listTasks returns the caller's tasks that have a schema. Visibility follows
-// the same RBAC list as GET /tasks.
+// listTasks returns the caller's tasks that have a description. Visibility
+// follows the same RBAC list as GET /tasks.
 func (m *McpServiceImpl) listTasks(caller models.AuditMetadata) ([]AgentTask, error) {
+	tasks, err := m.agentTasks(caller)
+	if err != nil {
+		return nil, err
+	}
+
+	result := []AgentTask{}
+	for _, task := range tasks {
+		result = append(result, toAgentTask(task))
+	}
+	return result, nil
+}
+
+// agentTasks returns the caller's tasks that have a description, the set agents
+// can discover and run through MCP.
+func (m *McpServiceImpl) agentTasks(caller models.AuditMetadata) ([]*models.Task, error) {
 	authList, err := m.authService.GetAuthorizationList(&models.Authorization{
 		UserID:   caller.UserID,
 		Provider: caller.Provider,
@@ -318,12 +372,90 @@ func (m *McpServiceImpl) listTasks(caller models.AuditMetadata) ([]AgentTask, er
 		return nil, err
 	}
 
-	result := []AgentTask{}
+	result := []*models.Task{}
 	for _, task := range tasks {
-		if len(task.Schema) == 0 {
+		if !hasAgentDescription(task) {
 			continue
 		}
-		result = append(result, toAgentTask(task))
+		result = append(result, task)
+	}
+	return result, nil
+}
+
+// hasAgentDescription reports whether a task has a non-blank description, the
+// condition for an agent to see or run it through MCP.
+func hasAgentDescription(task *models.Task) bool {
+	return strings.TrimSpace(task.Description) != ""
+}
+
+// searchTasks ranks the caller's tasks against the query words. A word that
+// appears in the task name scores higher than one that appears only in the
+// description. Tasks matching no word are left out.
+func (m *McpServiceImpl) searchTasks(caller models.AuditMetadata, in AgentSearchTasksInput) ([]AgentTaskMatch, error) {
+	seen := map[string]bool{}
+	var terms []string
+	for _, word := range strings.Fields(strings.ToLower(in.Query)) {
+		if !seen[word] {
+			seen[word] = true
+			terms = append(terms, word)
+		}
+	}
+	if len(terms) == 0 {
+		return nil, fmt.Errorf("query must not be empty")
+	}
+
+	if in.Limit < 0 || in.Limit > mcpSearchTasksMaxLimit {
+		return nil, fmt.Errorf("limit must be between 1 and %d", mcpSearchTasksMaxLimit)
+	}
+	limit := mcpSearchTasksDefaultLimit
+	if in.Limit > 0 {
+		limit = in.Limit
+	}
+
+	tasks, err := m.agentTasks(caller)
+	if err != nil {
+		return nil, err
+	}
+
+	type scoredTask struct {
+		task  *models.Task
+		score int
+	}
+	var matches []scoredTask
+	for _, task := range tasks {
+		name := strings.ToLower(task.Name)
+		description := strings.ToLower(task.Description)
+		score := 0
+		for _, term := range terms {
+			switch {
+			case strings.Contains(name, term):
+				score += mcpSearchNameWeight
+			case strings.Contains(description, term):
+				score += mcpSearchDescriptionWeight
+			}
+		}
+		if score > 0 {
+			matches = append(matches, scoredTask{task: task, score: score})
+		}
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		return matches[i].task.Name < matches[j].task.Name
+	})
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+
+	result := make([]AgentTaskMatch, 0, len(matches))
+	for _, match := range matches {
+		result = append(result, AgentTaskMatch{
+			ID:          match.task.ID.String(),
+			Name:        match.task.Name,
+			Description: match.task.Description,
+		})
 	}
 	return result, nil
 }
@@ -342,8 +474,8 @@ func (m *McpServiceImpl) getTask(caller models.AuditMetadata, rawID string) (Age
 	if err != nil {
 		return AgentTask{}, err
 	}
-	if len(task.Schema) == 0 {
-		return AgentTask{}, fmt.Errorf("task '%s': %w", task.Name, ErrSvcTaskNoSchema)
+	if !hasAgentDescription(task) {
+		return AgentTask{}, fmt.Errorf("task '%s': %w", task.Name, ErrSvcTaskNoDescription)
 	}
 
 	return toAgentTask(task), nil
@@ -363,8 +495,8 @@ func (m *McpServiceImpl) runTask(caller models.AuditMetadata, rawID string, extr
 	if err != nil {
 		return AgentJobResult{}, err
 	}
-	if len(task.Schema) == 0 {
-		return AgentJobResult{}, fmt.Errorf("task '%s': %w", task.Name, ErrSvcTaskNoSchema)
+	if !hasAgentDescription(task) {
+		return AgentJobResult{}, fmt.Errorf("task '%s': %w", task.Name, ErrSvcTaskNoDescription)
 	}
 
 	if extraVars == nil {

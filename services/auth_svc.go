@@ -70,7 +70,8 @@ func (a *AuthServiceImpl) Login(meta models.AuditMetadata, credentials *models.C
 	var user models.User
 	var err error
 
-	if credentials.Provider == "local" {
+	switch credentials.Provider {
+	case "local":
 		user, err = a.UserService.GetByUsernameAndProvider(credentials.Username, credentials.Provider)
 		if err != nil {
 			return "", -1, fmt.Errorf("user not found: %w", err)
@@ -79,7 +80,7 @@ func (a *AuthServiceImpl) Login(meta models.AuditMetadata, credentials *models.C
 		if err != nil {
 			return "", -1, fmt.Errorf("incorrect password: %w", err)
 		}
-	} else if credentials.Provider == "active_directory" {
+	case "active_directory":
 		err := helpers.BindAndSearch(a.config.LDAP, credentials.Username, credentials.Password)
 		if err != nil {
 			return "", -1, fmt.Errorf("failed to authenticate: %w", err)
@@ -89,7 +90,7 @@ func (a *AuthServiceImpl) Login(meta models.AuditMetadata, credentials *models.C
 			log.Println(err.Error())
 			return "", -1, fmt.Errorf("failed to create ldap user into local user db: %w", err)
 		}
-	} else {
+	default:
 		err := errors.New("provider does not exist")
 		return "", -1, fmt.Errorf("unknown provider: %w", err)
 	}
